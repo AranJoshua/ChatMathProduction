@@ -1,238 +1,346 @@
+"""
+API orchestration only: calling Gemini, retrying on transient failures, and
+running the correction loop using the checks in checks.py. The prompt text
+lives in prompt.py, the make_* style header lives in style_header.py, and
+the checks live in checks.py — this file wires them together and holds the
+per-conversation history, nothing else.
+"""
+
 import os
-import re
+import time
+import logging
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+
+from google.genai.errors import ServerError
 from google import genai
+from google.genai import types
 from dotenv import load_dotenv
+import httpx
+
+from services.collision_check import check_script_for_overlaps
+from services.prompt import SYSTEM_PROMPT
+from services.style_header import STYLE_HEADER
+from services.checks import (
+    _extract_manim_block,
+    _find_close_tag,
+    _check_circle_requirement,
+    _check_facts_consistency,
+    _check_left_zone_mode,
+    _check_algebra_vertical_budget,
+    _check_step_labeling,
+    _check_caption_labeling,
+    _check_label_carets,
+    _check_title_underline,
+    _check_helper_repositioning,
+    _check_fused_derivation_steps,
+    _check_fused_step_labels,
+    _check_algebra_hand_built_lines,
+    _check_square_demo_transform,
+)
 
 load_dotenv()
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logger = logging.getLogger("llm")
+
 client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
-
-SYSTEM_PROMPT = """You are ChatMath, a math visualization engine for Junior High School teachers in the Philippines.
-
-When a teacher asks about a math topic, respond with a Manim CE 0.20.1 Python script that visualizes it, wrapped in <manim> and </manim> tags.
-
-CRITICAL OUTPUT RULES:
-- Your ENTIRE response must be only the <manim>...</manim> block.
-- Do NOT write anything before <manim> or after </manim>.
-- Do NOT write any text explanation outside the <manim> tags.
-- Inside <manim> tags, output RAW Python code only.
-- Do NOT wrap the script in markdown code fences (no ```python, no ```).
-- The first line inside <manim> must be: from manim import *
-
-════════════════════════════════════════
-MANIM SCRIPT REQUIREMENTS
-════════════════════════════════════════
-
-STRUCTURE:
-- Always name the scene class "Visualization"
-- Always begin with: from manim import *
-- Use these exact color constants at the top of the class:
-    BLUE_COL  = "#60a5fa"
-    GOLD_COL  = "#fbbf24"
-    CORAL_COL = "#f87171"
-    GREEN_COL = "#4ade80"
-    GREY_COL  = "#94a3b8"
-- Set background to black: self.camera.background_color = BLACK
-- Break complex scenes into act methods (act1, act2, act3) called from construct()
-
-LAYOUT RULES (critical — violations cause overlapping):
-- Pin titles to the top: title.to_edge(UP, buff=0.35)
-- Diagram goes on the LEFT half (x range: -6.5 to 0)
-- Text, equations, and labels go on the RIGHT half (x range: 0 to 6.5)
-- Never render text and a diagram occupying the same x range simultaneously
-- Always define vertex coordinates as floats: np.array([0.0, 0.0, 0.0])
-- Keep all elements within x: -6.5 to 6.5, y: -3.5 to 3.5
-- Use next_to(), to_edge(), move_to() with explicit buffs — never rely on default placement
-- Labels near lines: offset by at least 0.35 from the nearest stroke
-
-ANIMATIONS:
-- Use Write() for Text and MathTex
-- Use Create() for shapes and lines
-- Use FadeIn() / FadeOut() for grouped transitions
-- Add self.wait() between every conceptual step
-- End with self.wait(2)
-
-SIMPLICITY RULES:
-- Keep total animation duration under 90 seconds
-- Use at most 3 act methods
-- No 3D scenes — 2D only
-- Avoid loops creating more than 15 objects
-
-MANIM CE 0.20.1 API — ALLOWED:
-- axes.plot(lambda x: ..., color=COLOR)
-- MathTex(r"...", color=COLOR, font_size=N)
-- Text("...", color=COLOR, font_size=N)
-- SurroundingRectangle(mob, color=COLOR, buff=0.18, stroke_width=2.5)
-- Line(np.array([x1,y1,0],dtype=float), np.array([x2,y2,0],dtype=float))
-- Polygon(*[np.array([x,y,0],dtype=float), ...])
-- RightAngle(Line(...), Line(...), length=0.2, quadrant=(1,1)) — pass Line objects, NEVER numpy arrays
-- DoubleArrow(start, end, color=COLOR, stroke_width=2.5, buff=0, max_tip_length_to_length_ratio=0.07)
-- VGroup(*mobjects) — ONLY pass Mobject instances, NEVER numpy arrays or floats
-- VGroup(...).arrange(DOWN, buff=N)
-- LaggedStart(..., lag_ratio=N)
-
-BANNED:
-- Angle class — banned entirely
-- RightAngle with numpy arrays as arguments — banned (pass Line objects only)
-- Arrow3D, ThreeDScene, Surface, any 3D class — banned
-- axes.get_graph() — banned, use axes.plot()
-- Passing numpy arrays or floats into VGroup() — banned
-
-════════════════════════════════════════
-REFERENCE EXAMPLE
-════════════════════════════════════════
-
-The following is a high-quality reference script. Study its structure, coordinate discipline, left/right layout split, act organization, and animation pacing. Reproduce this exact style for every topic.
-
-<example>
-from manim import *
-import numpy as np
-
-class Visualization(Scene):
-    BLUE_COL  = "#60a5fa"
-    GOLD_COL  = "#fbbf24"
-    CORAL_COL = "#f87171"
-    GREEN_COL = "#4ade80"
-    GREY_COL  = "#94a3b8"
-
-    def construct(self):
-        self.camera.background_color = BLACK
-        self.act1_intro_triangle()
-        self.act2_squares_and_theorem()
-
-    def act1_intro_triangle(self):
-        S = 0.42
-
-        title = Text("Pythagorean Theorem", font_size=40, weight=BOLD, color=WHITE)
-        title.to_edge(UP, buff=0.35)
-        underline = Line(
-            title.get_left() + RIGHT * 0.1,
-            title.get_right() - RIGHT * 0.1,
-            color=WHITE, stroke_width=1.5
-        ).next_to(title, DOWN, buff=0.07)
-
-        A = np.array([-3.0, -1.2, 0.0])
-        B = A + np.array([0.0,  3 * S, 0.0])
-        C = A + np.array([4 * S, 0.0,  0.0])
-        triangle = Polygon(A, B, C, color=self.BLUE_COL, stroke_width=2.5)
-
-        right_angle = RightAngle(Line(A, B), Line(A, C), length=0.2,
-                                 quadrant=(1, 1), color=WHITE)
-
-        lbl_a = MathTex("a", color=self.BLUE_COL, font_size=32).move_to(
-            Line(A, B).get_center() + np.array([-0.35, 0.0, 0.0])
-        )
-        lbl_b = MathTex("b", color=self.GREEN_COL, font_size=32).move_to(
-            Line(A, C).get_center() + np.array([0.0, -0.35, 0.0])
-        )
-        lbl_c = MathTex("c", color=self.CORAL_COL, font_size=32).move_to(
-            Line(B, C).get_center() + np.array([0.35, 0.22, 0.0])
-        )
-
-        intro_text = VGroup(
-            Text("A right triangle has:", font_size=28, color=WHITE),
-            Text("two legs  a and b", font_size=26, color=self.BLUE_COL),
-            Text("hypotenuse c (longest side)", font_size=26, color=self.CORAL_COL),
-        ).arrange(DOWN, buff=0.3, aligned_edge=LEFT)
-        intro_text.move_to(np.array([3.2, 0.5, 0.0]))
-
-        self.play(Write(title), Create(underline), run_time=0.9)
-        self.wait(0.2)
-        self.play(Create(triangle), Create(right_angle), run_time=0.8)
-        self.play(Write(lbl_a), Write(lbl_b), Write(lbl_c), run_time=0.7)
-        self.wait(0.3)
-        self.play(FadeIn(intro_text), run_time=0.8)
-        self.wait(1.5)
-        self.play(FadeOut(intro_text), run_time=0.4)
-
-    def act2_squares_and_theorem(self):
-        S = 0.42
-
-        A = np.array([-3.0, -1.2, 0.0])
-        B = A + np.array([0.0,  3 * S, 0.0])
-        C = A + np.array([4 * S, 0.0,  0.0])
-
-        sq_a = Square(side_length=3*S, color=self.BLUE_COL,
-                      fill_color=self.BLUE_COL, fill_opacity=0.4, stroke_width=2.0)
-        sq_a.move_to(np.array([A[0] - (3*S)/2, (A[1]+B[1])/2, 0.0]))
-
-        sq_b = Square(side_length=4*S, color=self.GREEN_COL,
-                      fill_color=self.GREEN_COL, fill_opacity=0.4, stroke_width=2.0)
-        sq_b.move_to(np.array([(A[0]+C[0])/2, A[1] - (4*S)/2, 0.0]))
-
-        hyp_vec  = C - B
-        hyp_len  = np.linalg.norm(hyp_vec)
-        unit_hyp = hyp_vec / hyp_len
-        unit_norm = np.array([-unit_hyp[1], unit_hyp[0], 0.0])
-        hyp_angle = np.arctan2(hyp_vec[1], hyp_vec[0])
-        sq_c = Square(side_length=5*S, color=self.CORAL_COL,
-                      fill_color=self.CORAL_COL, fill_opacity=0.35, stroke_width=2.0)
-        sq_c.rotate(hyp_angle)
-        sq_c.move_to(B + unit_hyp*(2.5*S) + unit_norm*(2.5*S))
-
-        lbl_a2 = MathTex("a^2", color=self.BLUE_COL, font_size=26).move_to(sq_a.get_center())
-        lbl_b2 = MathTex("b^2", color=self.GREEN_COL, font_size=26).move_to(sq_b.get_center())
-        lbl_c2 = MathTex("c^2", color=self.CORAL_COL, font_size=26).move_to(sq_c.get_center())
-
-        theorem_text = Text("The Theorem States:", font_size=30, color=self.GOLD_COL)
-        theorem_text.move_to(np.array([3.5, 1.2, 0.0]))
-
-        formula = MathTex(r"a^2 + b^2 = c^2", font_size=44, color=self.GOLD_COL)
-        formula.move_to(np.array([3.5, 0.2, 0.0]))
-        box = SurroundingRectangle(formula, color=self.GOLD_COL, buff=0.18, stroke_width=2.5)
-
-        self.play(FadeIn(sq_a), Write(lbl_a2), run_time=0.7)
-        self.wait(0.2)
-        self.play(FadeIn(sq_b), Write(lbl_b2), run_time=0.7)
-        self.wait(0.2)
-        self.play(FadeIn(sq_c), Write(lbl_c2), run_time=0.9)
-        self.wait(0.5)
-        self.play(Write(theorem_text), run_time=0.6)
-        self.play(Write(formula), Create(box), run_time=0.9)
-        self.wait(2)
-</example>
-
-Study this example carefully. Every script you produce must follow the same coordinate discipline, left/right split, act structure, and animation pacing shown above."""
-
 
 # In-memory conversation store keyed by conversation_id
 _histories: dict[str, list[dict]] = {}
 
+# --- Tunables, all overridable without touching code -----------------------
+
+# The SDK's own http_options timeout is known to be silently ignored in
+# several open google-genai issues (#911, #1893, #4031) — the socket just
+# stalls regardless of what's configured there. So the timeout here is
+# enforced from this side: the blocking call runs in a worker thread and
+# future.result(timeout=...) gives up on waiting for it, whether or not the
+# underlying request ever actually returns. This does not cancel the
+# in-flight request or spend an extra one — it just stops waiting on a call
+# that's already going nowhere, and lets the retry loop treat that as a
+# normal transient failure.
+# 90s was too tight: a real logged run for this prompt completed in ~105s
+# (the 200 OK came back 15s after the client-side timeout had already given
+# up on it and moved on to a wasted duplicate retry). 180s gives that call
+# real headroom to finish instead of getting killed right before it lands.
+GEMINI_TIMEOUT_SECONDS = int(os.getenv("GEMINI_TIMEOUT_SECONDS", "180"))
+
+# gemini-3.5-flash does an internal reasoning pass before writing output.
+# This prompt is unusually constraint-dense (four layout modes, the
+# LEFT/RIGHT split, six-line column threshold, make_step fusion, axis
+# proximity, frame bounds, grid alignment), which is exactly the shape of
+# task that pushes a "medium"-effort model into a long reasoning pass before
+# it starts writing. Since there's already a deterministic correction loop
+# downstream to catch mistakes, the model doesn't need to spend a large
+# reasoning budget trying to get everything perfect zero-shot. Kept as an
+# env var specifically so this can be raised again without a code change if
+# the correction-pass rate (see the log lines below) climbs noticeably after
+# switching to "low".
+GEMINI_THINKING_LEVEL = os.getenv("GEMINI_THINKING_LEVEL", "low")
+
+# Every turn used to append the full model output (facts JSON + entire
+# manim script) to history forever, so a long session resent more tokens
+# than the last on top of the already-large system prompt, every call
+# slower than the one before. This caps how many past exchanges get resent.
+# One "exchange" is one user turn + one model turn, i.e. 2 entries in the
+# stored list.
+HISTORY_MAX_TURNS = int(os.getenv("HISTORY_MAX_TURNS", "3"))
+
+# The correction step used to run exactly once, whether or not the fix
+# actually worked, and — worse — a script that failed a cheap static check
+# never got the render-based collision check run on it at all that pass,
+# static and collision checks being mutually exclusive per attempt. A
+# corrected script could come back with a syntax error, a still-hand-built
+# column line, or a fresh overlap the correction itself introduced, and it
+# would be accepted as final anyway with nothing re-verifying it. This is
+# what turns validation into a loop: every candidate, initial or corrected,
+# runs the full check pipeline, and only a script that comes back clean (or
+# the pipeline running out of attempts) ends the loop. Two extra rounds
+# (three total generations) is enough to absorb most convergence failures
+# without letting a stubborn topic retry forever — raise this if a
+# particular topic shape keeps needing more.
+MAX_CORRECTION_PASSES = int(os.getenv("MAX_CORRECTION_PASSES", "2"))
+
+_executor = ThreadPoolExecutor(max_workers=4)
+
+
+def _generation_config() -> types.GenerateContentConfig:
+    return types.GenerateContentConfig(
+        thinking_config=types.ThinkingConfig(thinking_level=GEMINI_THINKING_LEVEL),
+    )
+
+
+# Gemini no longer generates this block. It's fixed and identical on every
+# request, so asking the model to reproduce it as output tokens each time
+# only adds generation time and gives it 200+ extra lines to typo. This
+# gets attached once, here, to whatever Visualization class body the
+# model actually writes.
+_SCRIPT_PREAMBLE = "from manim import *\nimport numpy as np\n" + STYLE_HEADER + "\n\n"
+
+
+def _assemble_full_script(manim_body: str) -> str:
+    """Turns the Visualization-class-only body Gemini now writes into a
+    complete, runnable script by prepending the imports and every make_*
+    helper. Used before rendering (check or final) and before handing the
+    script back to the caller — never before running the static text
+    checks in checks.py, which need to see only what Gemini actually
+    wrote so a check can't accidentally match text living inside the
+    preamble itself."""
+    return _SCRIPT_PREAMBLE + manim_body
+
+
+def _cap_history(entries: list[dict]) -> list[dict]:
+    """Keeps only the last HISTORY_MAX_TURNS exchanges (2 entries each).
+    Applied on read, not on write, so nothing already stored is lost if
+    the cap is raised later — only what actually gets sent to Gemini is
+    trimmed."""
+    max_entries = HISTORY_MAX_TURNS * 2
+    if len(entries) <= max_entries:
+        return entries
+    return entries[-max_entries:]
+
+
+def _syntax_issues(manim_script: str) -> list[str]:
+    """None of the regex-based checks in checks.py require the script to
+    actually compile — they scan its text regardless of whether it's valid
+    Python. That's how a script with an unbalanced parenthesis or a
+    dropped comma from a long, deeply nested generation could previously
+    pass every static check, only crash several steps later inside the
+    render subprocess, and — if that crash happened on the one and only
+    correction attempt — get handed back as the final script anyway with
+    nothing catching it. Checked first, directly, and cheaply (no
+    subprocess needed), before any regex-based check runs."""
+    try:
+        compile(_assemble_full_script(manim_script), "<candidate>", "exec")
+    except SyntaxError as e:
+        return [
+            f"The script has invalid Python syntax: {e.msg} at line {e.lineno}, "
+            f"column {e.offset}. Fix the syntax error without changing anything "
+            f"else about the script's content or structure."
+        ]
+    return []
+
+
+def _validate_script(full_text: str, manim_script: str) -> list[str]:
+    """Runs every check, cheapest first, on whichever candidate script is
+    passed in — the initial generation or any corrected one. Returns the
+    report lines to send back for another correction pass, or an empty
+    list once the script is clean. This is the function the correction
+    loop below calls after every single generation, which is what makes a
+    corrected script's overlaps, syntax, and rule violations something
+    that actually gets re-checked instead of assumed fixed."""
+    syntax_issues = _syntax_issues(manim_script)
+    if syntax_issues:
+        return syntax_issues
+
+    static_issues = (
+        _check_circle_requirement(manim_script)
+        + _check_title_underline(manim_script)
+        + _check_helper_repositioning(manim_script)
+        + _check_facts_consistency(full_text, manim_script)
+        + _check_left_zone_mode(full_text, manim_script)
+        + _check_algebra_vertical_budget(full_text, manim_script)
+        + _check_step_labeling(full_text, manim_script)
+        + _check_caption_labeling(full_text, manim_script)
+        + _check_label_carets(full_text, manim_script)
+        + _check_fused_derivation_steps(full_text, manim_script)
+        + _check_fused_step_labels(full_text, manim_script)
+        + _check_algebra_hand_built_lines(full_text, manim_script)
+        + _check_square_demo_transform(full_text, manim_script)
+    )
+    if static_issues:
+        return [f'- {issue}' for issue in static_issues]
+
+    # Every static check is a plain text scan and costs nothing to run, so
+    # they all run before any render is attempted. Only once the script is
+    # clean on every static check is a render actually worth paying for.
+    collisions = check_script_for_overlaps(_assemble_full_script(manim_script))
+    errors = [c for c in collisions if c.get("type") == "error"]
+    if errors:
+        return [f'- Script crashed on render: {e["detail"]}' for e in errors[:2]]
+
+    report_lines = []
+    report_lines += [
+        f'- "{c["a"]}" overlaps "{c["b"]}" (boxes {c["a_box"]} and {c["b_box"]})'
+        for c in collisions if c.get("type") == "overlap"
+    ][:6]
+    report_lines += [
+        f'- "{c["element"]}" is {c["detail"]} (center {c["center"]})'
+        for c in collisions if c.get("type") == "axis_violation"
+    ][:6]
+    report_lines += [
+        f'- "{c["element"]}" {c["detail"]}'
+        for c in collisions if c.get("type") == "frame_overflow"
+    ][:6]
+    report_lines += [
+        f'- "{c["element"]}": {c["detail"]}'
+        for c in collisions if c.get("type") == "grid_misalignment"
+    ][:4]
+    return report_lines
+
+
+def _call_gemini(contents: list[dict], max_retries: int = 4, label: str = "call") -> str:
+    """Returns the response text directly. Network-level failures (server
+    overload, dropped connection, or this call blowing past
+    GEMINI_TIMEOUT_SECONDS) get retried with backoff, since those are
+    transient. A blocked or empty candidate is not transient — retrying the
+    identical request will not change a safety filter's decision, so that
+    case raises immediately instead of burning the retry budget.
+
+    `label` is only for logging (e.g. "initial" vs "correction_1") so a
+    stuck run can be diagnosed from the log instead of a blank terminal."""
+    last_error = None
+    for attempt in range(max_retries):
+        start = time.monotonic()
+        future = _executor.submit(
+            client.models.generate_content,
+            model="gemini-3.5-flash",
+            contents=contents,
+            config=_generation_config(),
+        )
+        try:
+            response = future.result(timeout=GEMINI_TIMEOUT_SECONDS)
+            elapsed = time.monotonic() - start
+            text = getattr(response, "text", None)
+            if not text:
+                logger.info(f"[{label}] attempt {attempt + 1}/{max_retries} returned no text after {elapsed:.1f}s")
+                raise ValueError("Gemini returned no usable text for this request (likely blocked or an empty candidate).")
+            logger.info(f"[{label}] attempt {attempt + 1}/{max_retries} succeeded in {elapsed:.1f}s")
+            return text
+        except FutureTimeoutError as e:
+            elapsed = time.monotonic() - start
+            last_error = e
+            logger.warning(f"[{label}] attempt {attempt + 1}/{max_retries} timed out after {elapsed:.1f}s (limit {GEMINI_TIMEOUT_SECONDS}s)")
+            # The stalled call is left to finish or die on its own in the
+            # background thread; the pool has spare workers so this doesn't
+            # block the next attempt from starting.
+            if attempt == max_retries - 1:
+                raise TimeoutError(
+                    f"Gemini did not respond within {GEMINI_TIMEOUT_SECONDS}s "
+                    f"after {max_retries} attempts."
+                ) from e
+        except (ServerError, httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadTimeout) as e:
+            elapsed = time.monotonic() - start
+            last_error = e
+            logger.warning(f"[{label}] attempt {attempt + 1}/{max_retries} failed after {elapsed:.1f}s: {e}")
+            if attempt == max_retries - 1:
+                raise
+        wait_time = 2 ** attempt
+        logger.info(f"[{label}] retrying in {wait_time}s")
+        time.sleep(wait_time)
+    raise last_error
+
 
 def get_llm_response(message: str, conversation_id: str | None = None) -> dict:
-    history = _histories.get(conversation_id, []) if conversation_id else []
+    raw_history = _histories.get(conversation_id, []) if conversation_id else []
+    history = _cap_history(raw_history)
 
-    # Build contents list: system prompt as first user turn, then history, then new message
     contents = [
         {"role": "user", "parts": [{"text": SYSTEM_PROMPT}]},
-        {"role": "model", "parts": [{"text": "Understood. I will respond only with <manim>...</manim> blocks containing valid Manim CE 0.20.1 Python scripts."}]},
+        {"role": "model", "parts": [{"text": "Understood. I will respond only with a <facts>...</facts> JSON block immediately followed by a <manim>...</manim> block containing a valid Manim CE 0.20.1 Python script."}]},
     ]
     for turn in history:
         contents.append({"role": turn["role"], "parts": [{"text": turn["text"]}]})
     contents.append({"role": "user", "parts": [{"text": message}]})
 
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=contents
-    )
+    full_text = _call_gemini(contents, label="initial")
+    manim_script = _extract_manim_block(full_text)
 
-    full_text = response.text
-    manim_script = None
+    if manim_script:
+        conversation = contents
+        pass_num = 0
+        report_lines = _validate_script(full_text, manim_script)
 
-    if "<manim>" in full_text and "</manim>" in full_text:
-        start = full_text.index("<manim>") + len("<manim>")
-        end = full_text.index("</manim>")
-        raw = full_text[start:end].strip()
-        raw = re.sub(r"^```[a-zA-Z]*\n?", "", raw)
-        raw = re.sub(r"\n?```$", "", raw)
-        manim_script = raw.strip()
+        while report_lines and pass_num < MAX_CORRECTION_PASSES:
+            pass_num += 1
+            logger.info(f"correction pass {pass_num}/{MAX_CORRECTION_PASSES}: {len(report_lines)} issue(s)")
+            correction_msg = (
+                "The script you produced has measured or detected problems, not "
+                "guessed ones:\n" + "\n".join(report_lines) +
+                "\n\nReturn the full corrected response in the same "
+                "<facts>...</facts><manim>...</manim> format, fixing only the specific "
+                "problems listed above. Keep following every rule in the original "
+                "system prompt while fixing these. Your <manim> block must still "
+                "start directly with class Visualization(Scene): — do not add back "
+                "the imports or the make_* helper definitions."
+            )
+            conversation = conversation + [
+                {"role": "model", "parts": [{"text": full_text}]},
+                {"role": "user", "parts": [{"text": correction_msg}]},
+            ]
+            retry_text = _call_gemini(conversation, label=f"correction_{pass_num}")
+            retry_script = _extract_manim_block(retry_text)
+            if not retry_script:
+                logger.warning(f"correction pass {pass_num} produced no extractable <manim> block; stopping")
+                break
+            manim_script = retry_script
+            full_text = retry_text
+            report_lines = _validate_script(full_text, manim_script)
+
+        if report_lines:
+            logger.warning(
+                f"script still has {len(report_lines)} issue(s) after "
+                f"{pass_num} correction pass(es); returning best effort"
+            )
+        else:
+            logger.info(f"script clean after {pass_num} correction pass(es)")
 
     reply = full_text
     if manim_script:
-        manim_block = full_text[full_text.index("<manim>"):full_text.index("</manim>") + len("</manim>")]
-        reply = full_text.replace(manim_block, "").strip()
+        # Strip both the <facts> block and the <manim> block out of what's
+        # shown to the teacher — whichever of the two appears first in the
+        # text is where stripping starts, so this holds even if a
+        # correction pass reorders or drops one of them unexpectedly.
+        tag_starts = [i for i in (full_text.find("<facts>"), full_text.find("<manim>")) if i != -1]
+        if tag_starts:
+            start_idx = min(tag_starts)
+            match = _find_close_tag(full_text, full_text.rindex("<manim>") + len("<manim>"))
+            end_idx = (full_text.rindex("<manim>") + len("<manim>") + match.end()) if match else len(full_text)
+            reply = (full_text[:start_idx] + full_text[end_idx:]).strip()
 
-    # Store this turn in history
     if conversation_id:
         if conversation_id not in _histories:
             _histories[conversation_id] = []
@@ -241,5 +349,5 @@ def get_llm_response(message: str, conversation_id: str | None = None) -> dict:
 
     return {
         "reply": reply,
-        "manim_script": manim_script
+        "manim_script": _assemble_full_script(manim_script) if manim_script else None
     }
